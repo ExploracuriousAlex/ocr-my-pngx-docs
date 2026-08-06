@@ -159,6 +159,23 @@ def get_or_create_tag(
     return int(response.json()["id"])
 
 
+def get_tag_id(
+    base_url: str, token: str, tag_name: str, verify: bool | str = True
+) -> Optional[int]:
+    """Return the ID of a tag by name, or None if it does not exist."""
+    url = f"{base_url}/api/tags/"
+    response = requests.get(
+        url,
+        headers=_headers(token),
+        params={"name__iexact": tag_name, "page_size": "1"},
+        timeout=30,
+        verify=verify,
+    )
+    response.raise_for_status()
+    results = response.json().get("results", [])
+    return int(results[0]["id"]) if results else None
+
+
 def find_documents_pending_ocr(
     base_url: str,
     token: str,
@@ -237,6 +254,29 @@ def wait_for_task(
     """
     url = f"{base_url}/api/tasks/"
     deadline = time.monotonic() + timeout_s
+    last_count: int | None = None
+    last_status: str = ""
+
+    def _extract_doc_id(task_obj: dict) -> Optional[int]:
+        """
+        Extract the created document ID from task payloads across
+        Paperless-ngx versions.
+        """
+        for key in ("related_document", "document_id"):
+            value = task_obj.get(key)
+            if value is not None:
+                return int(value)
+
+        related_ids = task_obj.get("related_document_ids") or []
+        if isinstance(related_ids, list) and related_ids:
+            return int(related_ids[0])
+
+        result_data = task_obj.get("result_data") or {}
+        if isinstance(result_data, dict) and result_data.get("document_id") is not None:
+            return int(result_data["document_id"])
+
+        return None
+
     while time.monotonic() < deadline:
         response = requests.get(
             url,
@@ -248,28 +288,49 @@ def wait_for_task(
         response.raise_for_status()
         tasks = response.json()
 
-        # The endpoint returns a list; find our task
-        task = None
+        # Paperless may return:
+        # 1) a plain list of task objects, or
+        # 2) a paginated envelope: {"count": ..., "results": [...]}.
+        task_items: list[dict]
         if isinstance(tasks, list):
-            for t in tasks:
-                if str(t.get("task_id") or t.get("id") or "") == str(task_uuid):
-                    task = t
-                    break
-            # If only one item is returned and UUID matches at root level, use it
-            if task is None and len(tasks) == 1:
-                task = tasks[0]
+            task_items = [t for t in tasks if isinstance(t, dict)]
+            last_count = len(task_items)
         elif isinstance(tasks, dict):
-            task = tasks
+            results = tasks.get("results")
+            if isinstance(results, list):
+                task_items = [t for t in results if isinstance(t, dict)]
+                count = tasks.get("count")
+                if isinstance(count, int):
+                    last_count = count
+                else:
+                    last_count = len(task_items)
+            else:
+                # Older/special responses with one task object at root level
+                task_items = [tasks]
+                last_count = 1
+        else:
+            task_items = []
+            last_count = 0
+
+        # Find the matching task by UUID.
+        task = None
+        for t in task_items:
+            if str(t.get("task_id") or t.get("id") or "") == str(task_uuid):
+                task = t
+                break
+
+        # Some responses may already be narrowed to the requested task.
+        if task is None and len(task_items) == 1:
+            task = task_items[0]
 
         if task is None:
-            raise PaperlessError(
-                f"Task {task_uuid} not found in /api/tasks/ response."
-            )
+            time.sleep(poll_interval_s)
+            continue
 
         status = task.get("status", "").upper()
+        last_status = status
         if status == "SUCCESS":
-            # The related_document field holds the new document ID
-            new_doc_id = task.get("related_document")
+            new_doc_id = _extract_doc_id(task)
             if new_doc_id is None:
                 raise PaperlessError(
                     f"Task {task_uuid} succeeded but did not return a document ID. "
@@ -277,7 +338,12 @@ def wait_for_task(
                 )
             return int(new_doc_id)
         if status in ("FAILURE", "REVOKED"):
-            result = task.get("result") or task.get("error") or ""
+            result = (
+                task.get("result")
+                or task.get("error")
+                or task.get("result_data")
+                or ""
+            )
             raise PaperlessError(
                 f"Paperless task {task_uuid} ended with status {status}: {result}"
             )
@@ -285,7 +351,9 @@ def wait_for_task(
         time.sleep(poll_interval_s)
 
     raise PaperlessError(
-        f"Timed out after {timeout_s}s waiting for Paperless task {task_uuid}."
+        "Timed out after "
+        f"{timeout_s}s waiting for Paperless task {task_uuid}. "
+        f"Last poll: count={last_count}, status={last_status or 'n/a'}."
     )
 
 

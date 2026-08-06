@@ -152,17 +152,26 @@ def process_document(
     original_owner: int | None = metadata.get("owner")
     original_permissions: dict | None = metadata.get("permissions")
 
-    # Ensure the OCR-done tag exists and is included on the new document
+    # Remove the pending tag and ensure the OCR-done tag is included
     try:
+        pending_tag_id = paperless_client.get_tag_id(
+            cfg.paperless_url, cfg.paperless_token, cfg.tag_pending, verify=cfg.verify_ssl
+        )
         ocr_tag_id = paperless_client.get_or_create_tag(
             cfg.paperless_url, cfg.paperless_token, cfg.tag_done, verify=cfg.verify_ssl
         )
     except paperless_client.PaperlessError as exc:
         click.echo(f"Error resolving tag {cfg.tag_done!r}: {exc}", err=True)
         return False
+
     existing_tags: list = upload_metadata.get("tags") or []
+    if pending_tag_id is not None:
+        existing_tags = [tag_id for tag_id in existing_tags if int(tag_id) != pending_tag_id]
+
     if ocr_tag_id not in existing_tags:
         upload_metadata["tags"] = existing_tags + [ocr_tag_id]
+    else:
+        upload_metadata["tags"] = existing_tags
 
     click.echo(f"    Title: {title!r}")
 
